@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Environment & Secrets (NEVER commit credentials)
+.env
+.env.*
+*.key
+*.pem
+*secret*
+*credential*
+
+# Data, Caches & Pipeline Artifacts
+artifacts/
+artifacts_*/
+data/
+raw/
+external/
+models/
+reports/
+state/
+*.parquet
+*.feather
+*.csv
+*.db
+*.sqlite
+OpenAPIScripMaster*.json
+desk_state.json
+deployment_bundle.json
+
+# Notebooks & OS
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
