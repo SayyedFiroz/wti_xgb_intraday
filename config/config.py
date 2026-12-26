@@ -42,6 +42,7 @@ VALID_PRIMARY_STRATEGIES: tuple[str, ...] = ("legacy_trend", "pullback_trend", "
 PRIMARY_COOLDOWN_BARS: int = 3       # Causal same-direction eligible-bar deduplication cooldown (0 = off)
 ENFORCE_HTF_TREND_FILTER: bool = False  # Optional causal daily HTF trend alignment filter (off by default to preserve baseline sample size)
 MIN_PRIMARY_ADX: float = 0.0         # Optional ADX(14) chop filter in primary signal (0.0 = off; e.g. 18.0 to A/B test)
+MIN_PRIMARY_ATR_PCT: float = 0.0     # Optional min ATR(14)/close volatility gate in primary signal (0.0 = off; e.g. 0.0055 for 55 bps)
 
 # Patch 1B & 4: Causal Roll Adjustment, Overlap Window, EIA Blackout & Macro Parity (MCX)
 APPLY_CAUSAL_MCX_ROLL_ADJUSTMENT: bool = True  # Causally ratio-adjust raw-stitched MCX expiry jumps (-447 bps observed)
@@ -709,6 +710,7 @@ class PipelineConfig:
     primary_cooldown_bars: int = PRIMARY_COOLDOWN_BARS
     enforce_htf_trend_filter: bool = ENFORCE_HTF_TREND_FILTER
     min_primary_adx: float = MIN_PRIMARY_ADX
+    min_primary_atr_pct: float = MIN_PRIMARY_ATR_PCT
     apply_causal_mcx_roll_adjustment: bool = APPLY_CAUSAL_MCX_ROLL_ADJUSTMENT
     enforce_overlap_mask: bool = ENFORCE_OVERLAP_MASK
     enforce_eia_blackout: bool = ENFORCE_EIA_BLACKOUT
@@ -814,6 +816,8 @@ class PipelineConfig:
             raise ValueError("TP_ATR_MULT and SL_ATR_MULT must be > 0.")
         if self.min_primary_adx < 0.0:
             raise ValueError("MIN_PRIMARY_ADX must be >= 0.")
+        if not math.isfinite(float(self.min_primary_atr_pct)) or float(self.min_primary_atr_pct) < 0.0:
+            raise ValueError("MIN_PRIMARY_ATR_PCT must be finite and >= 0.")
         if self.sign_consistency_min_folds < 1 or self.sign_consistency_min_folds > 5:
             raise ValueError("SIGN_CONSISTENCY_MIN_FOLDS must be between 1 and 5.")
         if self.small_n_eff_threshold <= 0.0:
@@ -915,6 +919,7 @@ def get_config(
         "primary_cooldown_bars": PRIMARY_COOLDOWN_BARS,
         "enforce_htf_trend_filter": ENFORCE_HTF_TREND_FILTER,
         "min_primary_adx": MIN_PRIMARY_ADX,
+        "min_primary_atr_pct": MIN_PRIMARY_ATR_PCT,
         "apply_causal_mcx_roll_adjustment": APPLY_CAUSAL_MCX_ROLL_ADJUSTMENT,
         "enforce_overlap_mask": ENFORCE_OVERLAP_MASK,
         "enforce_eia_blackout": ENFORCE_EIA_BLACKOUT,

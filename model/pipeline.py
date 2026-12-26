@@ -81,6 +81,17 @@ from sklearn.metrics import (
 
 # Optional Angel One live-data & macro dependencies (only required in live/macro mode)
 try:
+    import logzero
+except ImportError:  # pragma: no cover
+    logzero = None  # type: ignore[assignment]
+
+if logzero is not None:
+    if hasattr(logzero, "loglevel"):
+        logzero.loglevel(logging.CRITICAL)
+    if getattr(logzero, "logger", None) is not None:
+        logzero.logger.disabled = True
+
+try:
     import pyotp
 except ImportError:  # pragma: no cover
     pyotp = None  # type: ignore[assignment]
@@ -236,7 +247,10 @@ class RateLimiter:
 
 RETRYABLE_ERROR_CODES: set[str] = {
     "AB1004",
+    "AB1007",
     "AB1010",
+    "AB1019",
+    "AB1021",
     "AG8001",
     "AG8002",
     "AB2001",
@@ -253,7 +267,7 @@ def retry_with_backoff(
     max_delay: float = 30.0,
     jitter: float = 0.5,
 ) -> Callable[[Callable[..., T]], Callable[..., T]]:
-    """Retry HTTP 403/429/5xx, SmartAPI `AB1004`, and transient network errors with jitter."""
+    """Retry HTTP 403/429/5xx, SmartAPI `AB1004`/`AB1021`, and transient network errors with jitter."""
 
     def decorator(func: Callable[..., T]) -> Callable[..., T]:
         @functools.wraps(func)
@@ -288,7 +302,18 @@ def retry_with_backoff(
                     msg = str(exc).upper()
                     is_transient = any(
                         tok in msg
-                        for tok in ("403", "429", "AB1004", "TIMED OUT", "CONNECTION", "RATE LIMIT", "TOO MANY")
+                        for tok in (
+                            "403",
+                            "429",
+                            "AB1004",
+                            "AB1007",
+                            "AB1019",
+                            "AB1021",
+                            "TIMED OUT",
+                            "CONNECTION",
+                            "RATE LIMIT",
+                            "TOO MANY",
+                        )
                     )
                     if not is_transient or attempt >= max_retries:
                         raise
@@ -325,17 +350,47 @@ class InstrumentInfo:
 
 @contextmanager
 def _suppress_smartapi_secret_logs() -> Iterator[None]:
-    """Prevent `smartapi-python` from logging plaintext API key, PIN, or TOTP on auth failures."""
+    """Prevent `smartapi-python` and `logzero` from logging plaintext API key, PIN, or TOTP on auth/timeout failures."""
+    candidates: list[Any] = []
+    lz_mod = logzero if logzero is not None else sys.modules.get("logzero")
+    if lz_mod is not None:
+        lz_logger = getattr(lz_mod, "logger", None)
+        if lz_logger is not None:
+            candidates.append(lz_logger)
+
     sc_mod = sys.modules.get("SmartApi.smartConnect")
-    sc_logger = getattr(sc_mod, "log", None) or getattr(sc_mod, "logger", None)
-    prev_level = getattr(sc_logger, "level", None)
-    if sc_logger is not None and hasattr(sc_logger, "setLevel"):
-        sc_logger.setLevel(logging.CRITICAL)
+    if sc_mod is None and SmartConnect is not None:
+        sc_mod = sys.modules.get(getattr(SmartConnect, "__module__", ""))
+    if sc_mod is not None:
+        for attr in ("log", "logger"):
+            cand = getattr(sc_mod, attr, None)
+            if cand is not None:
+                candidates.append(cand)
+
+    seen_ids: set[int] = set()
+    targets: list[tuple[Any, bool | None, int | None]] = []
+    for lgr in candidates:
+        obj_id = id(lgr)
+        if obj_id in seen_ids:
+            continue
+        seen_ids.add(obj_id)
+        prev_disabled = getattr(lgr, "disabled", None)
+        prev_level = getattr(lgr, "level", None)
+        targets.append((lgr, prev_disabled, prev_level))
+
+    for lgr, _prev_disabled, _prev_level in targets:
+        if hasattr(lgr, "disabled"):
+            lgr.disabled = True
+        if hasattr(lgr, "setLevel"):
+            lgr.setLevel(logging.CRITICAL)
     try:
         yield
     finally:
-        if sc_logger is not None and prev_level is not None and hasattr(sc_logger, "setLevel"):
-            sc_logger.setLevel(prev_level)
+        for lgr, prev_disabled, prev_level in targets:
+            if prev_disabled is not None and hasattr(lgr, "disabled"):
+                lgr.disabled = prev_disabled
+            if prev_level is not None and hasattr(lgr, "setLevel"):
+                lgr.setLevel(prev_level)
 
 
 def authenticate_smartapi(
@@ -366,15 +421,15 @@ def authenticate_smartapi(
     @retry_with_backoff(max_retries=4, base_delay=1.5)
     def _create_session() -> Any:
         limiter.acquire()
-        client = SmartConnect(api_key=creds.api_key)
-        if use_manual:
-            totp_code = clean_manual
-        else:
-            rem = 30.0 - (time_mod.time() % 30.0)
-            if rem < 2.0:
-                time_mod.sleep(rem + 0.25)
-            totp_code = pyotp.TOTP(clean_secret).now()
         with _suppress_smartapi_secret_logs():
+            client = SmartConnect(api_key=creds.api_key)
+            if use_manual:
+                totp_code = clean_manual
+            else:
+                rem = 30.0 - (time_mod.time() % 30.0)
+                if rem < 2.0:
+                    time_mod.sleep(rem + 0.25)
+                totp_code = pyotp.TOTP(clean_secret).now()
             resp = client.generateSession(creds.client_id, creds.pin, totp_code)
         if not isinstance(resp, dict):
             raise RetryableSmartAPIError("Empty or non-dict response from SmartAPI generateSession.")
@@ -606,6 +661,7 @@ def fetch_historical_candles(
     end_dt_ist: datetime | None = None,
     lookback_days_override: int | None = None,
     use_cache: bool = True,
+    strict_chunks: bool = True,
 ) -> pd.DataFrame:
     """Fetch OHLCV candles in resumable `CHUNK_DAYS` Parquet chunks from Angel One SmartAPI."""
     end_ist = (end_dt_ist or datetime.now(IST_TZ)).astimezone(IST_TZ).replace(second=0, microsecond=0)
@@ -622,9 +678,11 @@ def fetch_historical_candles(
 
     safe_sym = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in inst.trading_symbol)
     frames: list[pd.DataFrame] = []
+    failed_chunks: list[str] = []
+    empty_chunks: list[str] = []
 
     @retry_with_backoff(max_retries=6, base_delay=1.5)
-    def _fetch_chunk_api(from_str: str, to_str: str) -> list[list[Any]]:
+    def _fetch_chunk_api(from_str: str, to_str: str) -> tuple[list[list[Any]], bool, str]:
         limiter.acquire()
         params = {
             "exchange": inst.exchange,
@@ -633,7 +691,8 @@ def fetch_historical_candles(
             "fromdate": from_str,
             "todate": to_str,
         }
-        resp = smart_api_client.getCandleData(params)
+        with _suppress_smartapi_secret_logs():
+            resp = smart_api_client.getCandleData(params)
         if not isinstance(resp, dict):
             raise RetryableSmartAPIError(f"Non-dict response from getCandleData ({from_str}..{to_str})")
         if not resp.get("status"):
@@ -648,8 +707,8 @@ def fetch_historical_candles(
                 err_code,
                 err_msg,
             )
-            return []
-        return list(resp.get("data") or [])
+            return [], True, f"{err_code}: {err_msg}"
+        return list(resp.get("data") or []), False, ""
 
     logger.info(
         "Fetching %s candles for %s:%s across %d chunk(s) (%s -> %s IST)...",
@@ -673,14 +732,34 @@ def fetch_historical_candles(
 
         if use_cache and cache_path.is_file() and is_completed_chunk:
             try:
-                chunk_df = pd.read_parquet(cache_path)
-                frames.append(_standardize_ohlcv_columns(chunk_df))
-                logger.info("  [%d/%d] Cache hit: %s (%d bars)", idx, len(chunks), cache_name, len(chunk_df))
-                continue
+                chunk_df = _standardize_ohlcv_columns(pd.read_parquet(cache_path))
+                if len(chunk_df) > 0:
+                    frames.append(chunk_df)
+                    logger.info("  [%d/%d] Cache hit: %s (%d bars)", idx, len(chunks), cache_name, len(chunk_df))
+                    continue
+                logger.warning("  [%d/%d] Cached chunk %s is empty; re-fetching...", idx, len(chunks), cache_name)
             except Exception as exc:
                 logger.warning("  [%d/%d] Cache read failed (%s); re-fetching...", idx, len(chunks), exc)
 
-        rows = _fetch_chunk_api(from_str, to_str)
+        had_api_error = False
+        api_err_detail = ""
+        try:
+            rows, had_api_error, api_err_detail = _fetch_chunk_api(from_str, to_str)
+        except (RetryableSmartAPIError, requests.exceptions.RequestException) as exc:
+            if not strict_chunks:
+                raise
+            rows = []
+            had_api_error = True
+            api_err_detail = str(exc)
+            logger.error(
+                "  [%d/%d] SmartAPI chunk failed after retries (%s -> %s): %s",
+                idx,
+                len(chunks),
+                from_str,
+                to_str,
+                exc,
+            )
+
         if rows:
             chunk_df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
             chunk_df = _standardize_ohlcv_columns(chunk_df)
@@ -689,7 +768,27 @@ def fetch_historical_candles(
             frames.append(chunk_df)
             logger.info("  [%d/%d] Fetched %d bars (%s -> %s)", idx, len(chunks), len(chunk_df), from_str, to_str)
         else:
-            logger.info("  [%d/%d] Empty response (%s -> %s)", idx, len(chunks), from_str, to_str)
+            is_interior = 1 < idx < len(chunks)
+            chunk_desc = f"[{idx}/{len(chunks)}] {from_str} -> {to_str}"
+            empty_chunks.append(chunk_desc)
+            if had_api_error:
+                failed_chunks.append(f"{chunk_desc} (API error: {api_err_detail})")
+                logger.warning("  %s Empty response due to API error (%s)", chunk_desc, api_err_detail)
+            elif is_interior:
+                failed_chunks.append(f"{chunk_desc} (empty interior chunk)")
+                logger.warning("  %s Empty interior chunk response", chunk_desc)
+            else:
+                logger.info("  %s Empty response", chunk_desc)
+
+    if strict_chunks and failed_chunks:
+        logger.error(
+            "Incomplete SmartAPI candle history (%d failed/empty chunk(s) out of %d; total empty=%d): %s",
+            len(failed_chunks),
+            len(chunks),
+            len(empty_chunks),
+            "; ".join(failed_chunks),
+        )
+        raise RuntimeError("Aborting: incomplete SmartAPI candle history due to throttled/empty chunk(s).")
 
     if not frames:
         return pd.DataFrame(columns=list(OHLCV_COLS), dtype="float64")
@@ -1499,6 +1598,10 @@ def _primary_legacy_trend(df_feats: pd.DataFrame, cfg_obj: PipelineConfig) -> np
         adx_arr = df_feats["adx_14"].to_numpy(dtype="float64")
         active_regime = active_regime & np.isfinite(adx_arr) & (adx_arr >= float(cfg_obj.min_primary_adx))
 
+    if cfg_obj.min_primary_atr_pct > 0.0 and "atr_pct_14" in df_feats.columns:
+        atr_pct_14 = df_feats["atr_pct_14"].to_numpy(dtype="float64")
+        active_regime = active_regime & np.isfinite(atr_pct_14) & (atr_pct_14 >= float(cfg_obj.min_primary_atr_pct))
+
     if cfg_obj.interval_minutes >= 15:
         long_fresh = (vwap_dist <= 3.5) & (ema21_dist <= 3.5) & (rsi_14 <= 82.0)
         short_fresh = (vwap_dist >= -3.5) & (ema21_dist >= -3.5) & (rsi_14 >= 18.0)
@@ -1564,6 +1667,10 @@ def _primary_pullback_trend(df_feats: pd.DataFrame, cfg_obj: PipelineConfig) -> 
         & (vol_rank >= min_vol_rank)
         & (rvol >= min_rvol)
     )
+
+    if cfg_obj.min_primary_atr_pct > 0.0 and "atr_pct_14" in df_feats.columns:
+        atr_pct_14 = df_feats["atr_pct_14"].to_numpy(dtype="float64")
+        active = active & np.isfinite(atr_pct_14) & (atr_pct_14 >= float(cfg_obj.min_primary_atr_pct))
 
     adx_hard = float(cfg_obj.min_primary_adx)
     adx_floor = max(16.0, adx_hard)
@@ -1637,6 +1744,10 @@ def _primary_squeeze_breakout(df_feats: pd.DataFrame, cfg_obj: PipelineConfig) -
     if cfg_obj.min_primary_adx > 0.0 and "adx_14" in df_feats.columns:
         adx_arr = df_feats["adx_14"].to_numpy(dtype="float64")
         active = active & np.isfinite(adx_arr) & (adx_arr >= float(cfg_obj.min_primary_adx))
+
+    if cfg_obj.min_primary_atr_pct > 0.0 and "atr_pct_14" in df_feats.columns:
+        atr_pct_14 = df_feats["atr_pct_14"].to_numpy(dtype="float64")
+        active = active & np.isfinite(atr_pct_14) & (atr_pct_14 >= float(cfg_obj.min_primary_atr_pct))
 
     in_squeeze = (sq_bb_prior <= 0.65) | (sq_atr_prior <= 1.05)
     vol_tod_ok = np.isfinite(vol_tod_z) & (vol_tod_z >= 0.0)
@@ -1717,6 +1828,8 @@ def _primary_regime_adaptive(df_feats: pd.DataFrame, cfg_obj: PipelineConfig) ->
     )
     if cfg_obj.min_primary_adx > 0.0:
         is_range = is_range & (adx_14 >= float(cfg_obj.min_primary_adx))
+    if cfg_obj.min_primary_atr_pct > 0.0:
+        is_range = is_range & np.isfinite(atr_pct_14) & (atr_pct_14 >= float(cfg_obj.min_primary_atr_pct))
 
     long_fade = (
         is_range
@@ -6675,6 +6788,7 @@ def run_walk_forward_pipeline(
         "primary_cooldown_bars": int(cfg_obj.primary_cooldown_bars),
         "enforce_htf_trend_filter": cfg_obj.enforce_htf_trend_filter,
         "min_primary_adx": cfg_obj.min_primary_adx,
+        "min_primary_atr_pct": cfg_obj.min_primary_atr_pct,
         "calibration_mode": effective_cal_mode,
         "threshold_mode": last_policy.threshold_mode if last_policy is not None else cfg_obj.threshold_mode,
         "wf_mode": cfg_obj.wf_mode,
@@ -7355,6 +7469,9 @@ def evaluate_signal_on_dataframe(
     if slippage_exceeded and entry_slippage_bps is not None:
         block_reasons.append(f"ENTRY_SLIPPAGE_EXCEEDED ({entry_slippage_bps:.1f}bps > {cfg_obj.max_entry_slippage_bps:.1f}bps)")
     if cfg_obj.uses_primary_side and primary_side == 0.0:
+        score = float("nan")
+        pred_ev_bps = None
+        score_train_oof_pct = None
         block_reasons.append("NO_PRIMARY_TREND_SIGNAL")
     elif raw_signal_dir == 0.0 and feats_finite:
         block_reasons.append(f"SCORE_BELOW_TAU ({score:.3f} < {tau:.3f})")
@@ -7430,6 +7547,13 @@ def evaluate_signal_on_dataframe(
     ev_disp = f" (~{pred_ev_bps:+.1f} bps gross)" if pred_ev_bps is not None else ""
     oof_pct_disp = f" [Train-OOF P{100.0 * score_train_oof_pct:.0f}]" if score_train_oof_pct is not None else ""
     ltp_disp = f"{live_ltp:.2f} (slip={entry_slippage_bps:.1f}bps)" if (live_ltp is not None and entry_slippage_bps is not None) else "N/A (using bar close)"
+    if primary_side == 0.0:
+        score_disp = f"N/A (primary_side=0, no setup)  (tau = {tau:+.3f}, mode={ticket_threshold_mode})"
+    else:
+        score_disp = (
+            f"{score if math.isfinite(score) else float('nan'):+.3f} {score_unit}{ev_disp}{oof_pct_disp}"
+            f"  (tau = {tau:+.3f}, mode={ticket_threshold_mode})"
+        )
     print(f"\n=== REAL TRADE-DESK CLOSED-CANDLE TICKET ({sym_disp} | {cfg_obj.interval} | {cfg_obj.primary_strategy} cd={cfg_obj.primary_cooldown_bars}) ===")
     if open_pos_alert:
         print(f"  *** OPEN POSITION ALERT *** : {open_pos_alert}")
@@ -7439,7 +7563,7 @@ def evaluate_signal_on_dataframe(
         f"  Execution Mode       : {exec_mode}\n"
         f"  DECISION             : {action}\n"
         f"  Primary Trend Side   : {int(primary_side):+d} ({'LONG' if primary_side > 0 else ('SHORT' if primary_side < 0 else 'NONE')})\n"
-        f"  Model Score vs Tau   : {score if math.isfinite(score) else float('nan'):+.3f} {score_unit}{ev_disp}{oof_pct_disp}  (tau = {tau:+.3f}, mode={ticket_threshold_mode})\n"
+        f"  Model Score vs Tau   : {score_disp}\n"
         f"  Bar Close / Live LTP : {ref_px:.2f}  | LTP={ltp_disp} | Roll-Clean ATR(14)={atr_inr:.2f}\n"
         f"  Desk State Today     : Trades={desk_state['trades_today']}/{cfg_obj.max_trades_per_day} "
         f"| RealizedPnL=Rs.{desk_state['realized_pnl_inr_today']:+.0f} (Breaker=-Rs.{max_daily_loss_inr:.0f})\n"
@@ -7489,6 +7613,7 @@ def _restore_config_from_bundle(
         ),
         "enforce_htf_trend_filter": bool(bundle.get("enforce_htf_trend_filter", False)),
         "min_primary_adx": float(bundle.get("min_primary_adx", 0.0)),
+        "min_primary_atr_pct": float(bundle.get("min_primary_atr_pct", 0.0)),
         "calibration_mode": str(bundle.get("calibration_mode", "auto")),
         "friction_bps_oneway_fut": float(bundle.get("friction_bps_oneway_fut", base_cfg.friction_bps_oneway_fut)),
         "friction_bps_oneway_opt_proxy": float(
@@ -7551,6 +7676,7 @@ def run_live_signal_check(
         end_dt_ist=now_ist,
         lookback_days_override=warmup_days,
         use_cache=False,
+        strict_chunks=False,
     )
     clean_recent = clean_and_validate_ohlcv(raw_recent, cfg_sig, check_coverage=False)
     macro_df = load_macro_wti_usdinr_data(dirs_sig["external"], cfg_sig, allow_download=True)
@@ -7731,6 +7857,7 @@ def run_offline_smoke_test(
     recency_half_life_days: float | None = None,
     enforce_htf_trend_filter: bool | None = None,
     min_primary_adx: float | None = None,
+    min_primary_atr_pct: float | None = None,
     enable_optuna: bool | None = None,
     n_optuna_trials: int | None = None,
     n_days: int | None = None,
@@ -7778,6 +7905,8 @@ def run_offline_smoke_test(
         overrides["enforce_htf_trend_filter"] = bool(enforce_htf_trend_filter)
     if min_primary_adx is not None:
         overrides["min_primary_adx"] = float(min_primary_adx)
+    if min_primary_atr_pct is not None:
+        overrides["min_primary_atr_pct"] = float(min_primary_atr_pct)
 
     cfg_local = get_config(artifacts_dir=artifacts_dir, **overrides)
     set_global_seed(cfg_local.seed)
@@ -7787,7 +7916,7 @@ def run_offline_smoke_test(
 
     logger.info(
         "=== OFFLINE WALK-FORWARD VERIFICATION | %s:%s | interval=%s | target=%s | H=%d | TP/SL=%.1f/%.1f | "
-        "primary=%s(cd=%d) | wf=%s | tau=%s | hl=%s | cal=%s | optuna=%s ===",
+        "primary=%s(cd=%d) | min_atr=%.1fbps | wf=%s | tau=%s | hl=%s | cal=%s | optuna=%s ===",
         cfg_local.exchange,
         cfg_local.normalized_symbol,
         cfg_local.interval,
@@ -7797,6 +7926,7 @@ def run_offline_smoke_test(
         cfg_local.sl_atr_mult,
         cfg_local.primary_strategy,
         cfg_local.primary_cooldown_bars,
+        cfg_local.min_primary_atr_pct * 10_000.0,
         cfg_local.wf_mode,
         cfg_local.threshold_mode,
         cfg_local.recency_half_life_days,
@@ -7834,9 +7964,11 @@ def run_live_pipeline(
     recency_half_life_days: float | None = None,
     enforce_htf_trend_filter: bool | None = None,
     min_primary_adx: float | None = None,
+    min_primary_atr_pct: float | None = None,
     target_mode: str | None = None,
     enable_optuna: bool | None = None,
     n_optuna_trials: int | None = None,
+    overwrite: bool = False,
 ) -> dict[str, Any]:
     """Run full live Angel One SmartAPI Walk-Forward pipeline (Cells 1-8)."""
     overrides: dict[str, Any] = {}
@@ -7878,6 +8010,8 @@ def run_live_pipeline(
         overrides["enforce_htf_trend_filter"] = bool(enforce_htf_trend_filter)
     if min_primary_adx is not None:
         overrides["min_primary_adx"] = float(min_primary_adx)
+    if min_primary_atr_pct is not None:
+        overrides["min_primary_atr_pct"] = float(min_primary_atr_pct)
     if target_mode is not None:
         overrides["target_mode"] = target_mode
     if enable_optuna is not None:
@@ -7887,6 +8021,12 @@ def run_live_pipeline(
     cfg_live = get_config(artifacts_dir=artifacts_dir, **overrides)
     set_global_seed(cfg_live.seed)
     dirs_live = ensure_artifact_dirs(cfg_live.artifacts_dir)
+    existing_bundle_path = dirs_live["models"] / "deployment_bundle.json"
+    if existing_bundle_path.is_file() and not overwrite:
+        raise RuntimeError(
+            f"Refusing to overwrite existing saved deployment bundle at {existing_bundle_path}. "
+            "Specify a new --artifacts-dir or pass --overwrite to replace the saved model."
+        )
 
     limiter = RateLimiter(max_rps=1.5)
     client = authenticate_smartapi(rate_limiter=limiter, manual_totp=manual_totp)
@@ -7896,7 +8036,7 @@ def run_live_pipeline(
         overrides["default_lot_size"] = int(inst.lot_size)
         cfg_live = get_config(artifacts_dir=artifacts_dir, **overrides)
 
-    raw_df = fetch_historical_candles(client, inst, cfg_live, dirs_live["raw"], limiter)
+    raw_df = fetch_historical_candles(client, inst, cfg_live, dirs_live["raw"], limiter, strict_chunks=True)
     stitched_df = load_and_stitch_external_history(raw_df, cfg_live, dirs_live["external"])
     clean_df = clean_and_validate_ohlcv(stitched_df, cfg_live, check_coverage=True)
     roll_audit = audit_mcx_rollovers(clean_df, cfg_live)
@@ -8040,6 +8180,12 @@ if __name__ == "__main__":
         default=None,
         help="Optional minimum ADX14 chop filter on primary signals (0.0 = disabled by default).",
     )
+    parser.add_argument(
+        "--min-primary-atr-bps",
+        type=float,
+        default=None,
+        help="Optional minimum ATR(14)/close volatility gate in bps on primary signals (e.g. 55 -> 0.0055; 0 = disabled).",
+    )
     parser.add_argument("--capital", type=float, default=None, help="Override desk ACCOUNT_CAPITAL_INR for --signal/--watch sizing.")
     parser.add_argument("--target-mode", choices=("triple_barrier", "binary_return", "regression", "meta_ev"), default=None)
     parser.add_argument("--exchange", choices=("MCX", "NSE", "BSE"), default=None)
@@ -8048,10 +8194,21 @@ if __name__ == "__main__":
     parser.add_argument("--optuna-trials", type=int, default=None, help="Override N_OPTUNA_TRIALS (default: 30).")
     parser.add_argument("--days", type=int, default=None, help="Synthetic trading days for offline test (default: 510 MCX / 487 NSE ~ 24m).")
     parser.add_argument("--artifacts-dir", type=str, default=None, help="Override artifacts output directory.")
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        default=False,
+        help="Allow --live to overwrite an existing saved model/deployment_bundle.json in --artifacts-dir.",
+    )
     cli_args = parser.parse_args()
 
     opt_flag: bool | None = False if cli_args.no_optuna else None
     htf_flag: bool | None = True if cli_args.htf_trend_filter else None
+    min_primary_atr_pct_val: float | None = (
+        float(cli_args.min_primary_atr_bps) / 10_000.0
+        if cli_args.min_primary_atr_bps is not None
+        else None
+    )
 
     if cli_args.reset_desk_state:
         cfg_rst = get_config(artifacts_dir=cli_args.artifacts_dir)
@@ -8115,6 +8272,8 @@ if __name__ == "__main__":
             pa_overrides["enforce_htf_trend_filter"] = htf_flag
         if cli_args.min_primary_adx is not None:
             pa_overrides["min_primary_adx"] = float(cli_args.min_primary_adx)
+        if min_primary_atr_pct_val is not None:
+            pa_overrides["min_primary_atr_pct"] = min_primary_atr_pct_val
         cfg_pa = get_config(artifacts_dir=cli_args.artifacts_dir, **pa_overrides)
         set_global_seed(cfg_pa.seed)
         dirs_pa = ensure_artifact_dirs(cfg_pa.artifacts_dir)
@@ -8162,9 +8321,11 @@ if __name__ == "__main__":
             recency_half_life_days=cli_args.recency_halflife,
             enforce_htf_trend_filter=htf_flag,
             min_primary_adx=cli_args.min_primary_adx,
+            min_primary_atr_pct=min_primary_atr_pct_val,
             target_mode=cli_args.target_mode,
             enable_optuna=opt_flag,
             n_optuna_trials=cli_args.optuna_trials,
+            overwrite=cli_args.overwrite,
         )
     else:
         run_offline_smoke_test(
@@ -8185,6 +8346,7 @@ if __name__ == "__main__":
             recency_half_life_days=cli_args.recency_halflife,
             enforce_htf_trend_filter=htf_flag,
             min_primary_adx=cli_args.min_primary_adx,
+            min_primary_atr_pct=min_primary_atr_pct_val,
             enable_optuna=opt_flag,
             n_optuna_trials=cli_args.optuna_trials,
             n_days=cli_args.days,
